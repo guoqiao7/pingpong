@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/frank/pingpong/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
