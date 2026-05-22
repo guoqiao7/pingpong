@@ -1,4 +1,0 @@
-/home/frank/pingpong/build/CMakeFiles/pingpong_attention.dir
-/home/frank/pingpong/build/CMakeFiles/pingpong_demo.dir
-/home/frank/pingpong/build/CMakeFiles/edit_cache.dir
-/home/frank/pingpong/build/CMakeFiles/rebuild_cache.dir

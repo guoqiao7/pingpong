@@ -1,2 +1,0 @@
-/usr/bin/ar qc libpingpong_attention.a CMakeFiles/pingpong_attention.dir/src/pingpong_attention.cu.o
-/usr/bin/ranlib libpingpong_attention.a
