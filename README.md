@@ -26,6 +26,10 @@ If you need a specific CUDA toolkit path:
 ```bash
 make bench CUDA_HOME=/usr/local/cuda
 ```
+- `EPILOGUE_STAGE` (default `0`, set `1`: bias + ReLu, set `2`: bias + ReLU + residual, set `3`: bias + ReLU + residual + GELU)
+
+example:
+make bench EPILOGUE_STAGE=3
 
 ## Run
 

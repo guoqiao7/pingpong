@@ -33,6 +33,18 @@ __device__ __forceinline__ float apply_epilogue(float x, int g_row, int g_col, i
     return x;
 }
 
+enum DbStatIndex : int {
+    DB_LOAD_CYCLES = 0,
+    DB_LOAD_COUNT = 1,
+    DB_COMPUTE_CYCLES = 2,
+    DB_COMPUTE_COUNT = 3,
+    DB_STORE_CYCLES = 4,
+    DB_STORE_COUNT = 5,
+    DB_EPILOGUE_CYCLES = 6,
+    DB_EPILOGUE_COUNT = 7,
+    DB_NUM_STATS = 8
+};
+
 __device__ static inline uint64_t matrix_descriptor_encode(uint64_t x) { return (((x) & 0x3FFFF) >> 0x4); }
 
 __device__ uint64_t make_smem_desc(bf16* ptr) {
@@ -392,7 +404,6 @@ template<int VERSION, int BM, int BN, int TM, int TN>
 struct Schedule;
 
 constexpr int SPACE_LEN = 128;
-int *_dspace;
 
 template<int BM, int BN, int TM, int TN>
 struct Schedule<0, BM, BN, TM, TN> {
@@ -495,7 +506,7 @@ template<int BM, int BN, int BK, int NUM_THREADS, int QSIZE, int CLUSTER_M, int 
 __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CLUSTER_N, 1, 1) matmulKernel14(
     int M, int N, int K, bf16* C, const bf16* bias, const bf16* residual,
     const __grid_constant__ CUtensorMap tensorMapC, const __grid_constant__ CUtensorMap tensorMapA,
-    const __grid_constant__ CUtensorMap tensorMapB, int* dspace, int num_sms) {
+    const __grid_constant__ CUtensorMap tensorMapB, int num_sms, unsigned long long* DB) {
     constexpr int WGMMA_M = 64, WGMMA_K = 16, WGMMA_N=BN;
     constexpr int num_consumers = (NUM_THREADS / 128) - 1;
     constexpr int CLUSTERS = CLUSTER_M * CLUSTER_N;
@@ -509,15 +520,8 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
     bf16 *sC = s.C;
     uint64_t* full = s.full;
     uint64_t* empty = s.empty;
-    int* space[2];
-    space[0] = s.space[0], space[1] = s.space[1];
-    
-    uint32_t rank;
-    asm volatile("mov.u32 %0, %clusterid.x;\n" : "=r"(rank) :);
-    if (threadIdx.x < SPACE_LEN) {
-        space[0][threadIdx.x] = dspace[2*rank*SPACE_LEN+threadIdx.x];
-        space[1][threadIdx.x] = dspace[(2*rank+1)*SPACE_LEN+threadIdx.x];
-    }
+    uint32_t cluster_id;
+    asm volatile("mov.u32 %0, %clusterid.x;\n" : "=r"(cluster_id) :);
 
     const int num_blocks_k = K / BK;
     int wg_idx = threadIdx.x / 128;
@@ -537,9 +541,10 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
     asm volatile("barrier.cluster.arrive;\n" : :);
     asm volatile("barrier.cluster.wait;\n" : :);
     
-    asm volatile("mov.u32 %0, %cluster_ctarank;\n" : "=r"(rank) :);
-    uint32_t rank_m = rank / CLUSTER_N;
-    uint32_t rank_n = rank % CLUSTER_N;
+    uint32_t cta_rank;
+    asm volatile("mov.u32 %0, %cluster_ctarank;\n" : "=r"(cta_rank) :);
+    uint32_t rank_m = cta_rank / CLUSTER_N;
+    uint32_t rank_n = cta_rank % CLUSTER_N;
 
     // Producer
     if (wg_idx == 0) {
@@ -552,9 +557,13 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
             for (int i = 0; i < CLUSTER_M; ++i) {
                 col_mask |= (1 << (i * CLUSTER_N));
             }
-            Schedule<2, BM*CLUSTER_M, BN*CLUSTER_N, 16/CLUSTER_M, 8/CLUSTER_N> schedule[2] = {
-                Schedule<2, BM*CLUSTER_M, BN*CLUSTER_N, 16/CLUSTER_M, 8/CLUSTER_N>(M, N, rank*2, space[0]),
-                Schedule<2, BM*CLUSTER_M, BN*CLUSTER_N, 16/CLUSTER_M, 8/CLUSTER_N>(M, N, rank*2+1, space[1])
+            constexpr int sched_tm = 16 / CLUSTER_M;
+            constexpr int sched_tn = 1;
+            int sched_sms = num_sms * num_consumers / CLUSTERS;
+            int worker_base = int(cluster_id) * num_consumers;
+            Schedule<1, BM*CLUSTER_M, BN*CLUSTER_N, sched_tm, sched_tn> schedule[2] = {
+                Schedule<1, BM*CLUSTER_M, BN*CLUSTER_N, sched_tm, sched_tn>(M, N, worker_base, nullptr, sched_sms),
+                Schedule<1, BM*CLUSTER_M, BN*CLUSTER_N, sched_tm, sched_tn>(M, N, worker_base+1, nullptr, sched_sms)
             };
             bool can = true;
             int num_block_m, num_block_n;
@@ -597,12 +606,18 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
         constexpr int num_regs = (num_consumers == 1 ? 256 : (num_consumers == 2 ? 240 : 160));
         warpgroup_reg_alloc<num_regs>();
         float d[BM/WGMMA_M][WGMMA_N/16][8];
+        unsigned long long load_cycles = 0, compute_cycles = 0, store_cycles = 0, epilogue_cycles = 0;
+        unsigned long long load_count = 0, compute_count = 0, store_count = 0, epilogue_count = 0;
         --wg_idx;
         int p = 0, tcp = 0;
         int qidx = 0;
         int lane = tid % 32, warp = tid / 32, row = warp*16 + lane / 4;
         int num_block_m, num_block_n;
-        Schedule<2, BM*CLUSTER_M, BN*CLUSTER_N, 16/CLUSTER_M, 8/CLUSTER_N> schedule(M, N, rank*2+(wg_idx-1), space[wg_idx]);
+        constexpr int sched_tm = 16 / CLUSTER_M;
+        constexpr int sched_tn = 1;
+        int sched_sms = num_sms * num_consumers / CLUSTERS;
+        int worker_base = int(cluster_id) * num_consumers;
+        Schedule<1, BM*CLUSTER_M, BN*CLUSTER_N, sched_tm, sched_tn> schedule(M, N, worker_base + wg_idx, nullptr, sched_sms);
         while (schedule.next(num_block_m, num_block_n)) {
             num_block_n = num_block_n * CLUSTER_N + rank_n;
             num_block_m = num_block_m * CLUSTER_M + rank_m;
@@ -615,7 +630,11 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
             wait(&s.tc[wg_idx], tcp);
             // if (tid == 0) printf("Starting MMA %d\n", wg_idx);
             {
+                unsigned long long t_wait0 = 0, t_wait1 = 0, t_comp0 = 0, t_comp1 = 0;
+                if (tid == 0) t_wait0 = clock64();
                 wait(&full[qidx], p);
+                if (tid == 0) t_wait1 = clock64();
+                if (tid == 0) t_comp0 = clock64();
                 warpgroup_arrive();
                 #pragma unroll
                 for (int m_it = 0; m_it < BM/WGMMA_M; ++m_it) {
@@ -642,11 +661,22 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
                 }
                 warpgroup_commit_batch();
                 warpgroup_wait<0>();
+                if (tid == 0) t_comp1 = clock64();
                 if (tid < CLUSTERS) arrive_cluster(&empty[qidx], tid);
                 ++qidx; if (qidx == QSIZE) { qidx = 0; p ^= 1; }
+                if (tid == 0) {
+                    load_cycles += (t_wait1 - t_wait0);
+                    compute_cycles += (t_comp1 - t_comp0);
+                    ++load_count;
+                    ++compute_count;
+                }
             }
             for (int block_k_iter = 1; block_k_iter < num_blocks_k; ++block_k_iter) {
+                unsigned long long t_wait0 = 0, t_wait1 = 0, t_comp0 = 0, t_comp1 = 0;
+                if (tid == 0) t_wait0 = clock64();
                 wait(&full[qidx], p);
+                if (tid == 0) t_wait1 = clock64();
+                if (tid == 0) t_comp0 = clock64();
                 warpgroup_arrive();
                 #pragma unroll
                 for (int m_it = 0; m_it < BM/WGMMA_M; ++m_it) {
@@ -664,8 +694,15 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
                 }
                 warpgroup_commit_batch();
                 warpgroup_wait<0>();
+                if (tid == 0) t_comp1 = clock64();
                 if (tid < CLUSTERS) arrive_cluster(&empty[qidx], tid);
                 ++qidx; if (qidx == QSIZE) { qidx = 0; p ^= 1; }
+                if (tid == 0) {
+                    load_cycles += (t_wait1 - t_wait0);
+                    compute_cycles += (t_comp1 - t_comp0);
+                    ++load_count;
+                    ++compute_count;
+                }
             }
             if (tid == 0) arrive(&s.tc[wg_idx ^ 1]);
             tcp ^= 1;
@@ -676,7 +713,11 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
             }
             // if (tid == 0) printf("Finished MMA %d\n", wg_idx);
 
-            if (tid == 0) asm volatile("cp.async.bulk.wait_group 0;");
+            unsigned long long t_store0 = 0, t_store1 = 0;
+            unsigned long long epilogue_cycles_this_tile = 0;
+            if (tid == 0) {
+                asm volatile("cp.async.bulk.wait_group 0;");
+            }
             asm volatile("bar.sync 11, 128;\n");
             #pragma unroll
             for (int m_it = 0; m_it < BM/WGMMA_M; ++m_it) {
@@ -693,24 +734,69 @@ __global__  __launch_bounds__(NUM_THREADS) void  __cluster_dims__(CLUSTER_M * CL
                     int g_col9 = tile_col_base + col + 9;
                     int g_row0 = tile_row_base + row;
                     int g_row8 = tile_row_base + row + 8;
+#if MATMUL14_EPILOGUE_STAGE > 0
+                    unsigned long long t_apply0 = 0, t_apply1 = 0;
+                    if (tid == 0) t_apply0 = clock64();
+                    float v0 = apply_epilogue(d[m_it][w/16][0], g_row0, g_col0, M, bias, residual);
+                    float v1 = apply_epilogue(d[m_it][w/16][2], g_row8, g_col0, M, bias, residual);
+                    float v2 = apply_epilogue(d[m_it][w/16][1], g_row0, g_col1, M, bias, residual);
+                    float v3 = apply_epilogue(d[m_it][w/16][3], g_row8, g_col1, M, bias, residual);
+                    float v4 = apply_epilogue(d[m_it][w/16][4], g_row0, g_col8, M, bias, residual);
+                    float v5 = apply_epilogue(d[m_it][w/16][6], g_row8, g_col8, M, bias, residual);
+                    float v6 = apply_epilogue(d[m_it][w/16][5], g_row0, g_col9, M, bias, residual);
+                    float v7 = apply_epilogue(d[m_it][w/16][7], g_row8, g_col9, M, bias, residual);
+                    if (tid == 0) {
+                        t_apply1 = clock64();
+                        epilogue_cycles_this_tile += (t_apply1 - t_apply0);
+                    }
+#endif
                     #define ST(i, j, v) block_sC[(j)*WGMMA_M + (i)] = v;
-                    ST(row, col,   apply_epilogue(d[m_it][w/16][0], g_row0, g_col0, M, bias, residual));
-                    ST(row+8, col, apply_epilogue(d[m_it][w/16][2], g_row8, g_col0, M, bias, residual));
-                    ST(row, col+1, apply_epilogue(d[m_it][w/16][1], g_row0, g_col1, M, bias, residual));
-                    ST(row+8, col+1, apply_epilogue(d[m_it][w/16][3], g_row8, g_col1, M, bias, residual));
-                    ST(row, col+8, apply_epilogue(d[m_it][w/16][4], g_row0, g_col8, M, bias, residual));
-                    ST(row+8, col+8, apply_epilogue(d[m_it][w/16][6], g_row8, g_col8, M, bias, residual));
-                    ST(row, col+9, apply_epilogue(d[m_it][w/16][5], g_row0, g_col9, M, bias, residual));
-                    ST(row+8, col+9, apply_epilogue(d[m_it][w/16][7], g_row8, g_col9, M, bias, residual));
+                    #if MATMUL14_EPILOGUE_STAGE > 0
+                    ST(row, col, v0);
+                    ST(row+8, col, v1);
+                    ST(row, col+1, v2);
+                    ST(row+8, col+1, v3);
+                    ST(row, col+8, v4);
+                    ST(row+8, col+8, v5);
+                    ST(row, col+9, v6);
+                    ST(row+8, col+9, v7);
+                    #else
+                    ST(row, col, d[m_it][w/16][0]);
+                    ST(row+8, col, d[m_it][w/16][2]);
+                    ST(row, col+1, d[m_it][w/16][1]);
+                    ST(row+8, col+1, d[m_it][w/16][3]);
+                    ST(row, col+8, d[m_it][w/16][4]);
+                    ST(row+8, col+8, d[m_it][w/16][6]);
+                    ST(row, col+9, d[m_it][w/16][5]);
+                    ST(row+8, col+9, d[m_it][w/16][7]);
+                    #endif
                     #undef ST
                 }
             }
+            if (tid == 0) t_store0 = clock64();
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             asm volatile("bar.sync 10, 128;\n");
             if (tid == 0) {
                 store_async(&tensorMapC, sC, num_block_m*BM, num_block_n*BN);
                 asm volatile("cp.async.bulk.commit_group;");
+                t_store1 = clock64();
+                store_cycles += (t_store1 - t_store0);
+#if MATMUL14_EPILOGUE_STAGE > 0
+                epilogue_cycles += epilogue_cycles_this_tile;
+                ++epilogue_count;
+#endif
+                ++store_count;
             }
+        }
+        if (DB != nullptr && tid == 0) {
+            atomicAdd(&DB[DB_LOAD_CYCLES], load_cycles);
+            atomicAdd(&DB[DB_LOAD_COUNT], load_count);
+            atomicAdd(&DB[DB_COMPUTE_CYCLES], compute_cycles);
+            atomicAdd(&DB[DB_COMPUTE_COUNT], compute_count);
+            atomicAdd(&DB[DB_STORE_CYCLES], store_cycles);
+            atomicAdd(&DB[DB_STORE_COUNT], store_count);
+            atomicAdd(&DB[DB_EPILOGUE_CYCLES], epilogue_cycles);
+            atomicAdd(&DB[DB_EPILOGUE_COUNT], epilogue_count);
         }
     }
 }
@@ -779,9 +865,9 @@ void createHilbert(int M, int N, int CORES, int *space) {
 
 // Factor: 2263.915771, Times: 4096, Load: 1641.335504, Compute: 1189.903631,  Store: 9115.878662
 void runKernel14(int M, int N, int K, bf16 *A, bf16 *B, bf16 *C,
-                 const bf16* bias, const bf16* residual, int *DB) {
+                 const bf16* bias, const bf16* residual, unsigned long long *DB) {
     constexpr int BM = 128;
-    constexpr int BN = 192;
+    constexpr int BN = 128;
     constexpr int BK = 128;
     constexpr int NUM_THREADS = 128*3;
     constexpr int QSIZE = 2;
@@ -794,7 +880,7 @@ void runKernel14(int M, int N, int K, bf16 *A, bf16 *B, bf16 *C,
     int num_sms = prop.multiProcessorCount;
     assert(num_sms > 0);
     assert(num_sms % (CLUSTER_M*CLUSTER_N) == 0);
-    printf("Running pingpong experimental kernel with %d SMs\n", num_sms);
+    // printf("Running pingpong experimental kernel with %d SMs\n", num_sms);
     if ((M % BM) != 0 || (N % BN) != 0) {
         printf("Kernel14 TMA-store-only requires M%%BM==0 and N%%BN==0. Got M=%d N=%d BM=%d BN=%d\n", M, N, BM, BN);
         return;
@@ -807,11 +893,6 @@ void runKernel14(int M, int N, int K, bf16 *A, bf16 *B, bf16 *C,
         _prev_m = M;
         _prev_n = N;
         _prev_k = K;
-        int *space;
-        space = (int*)malloc(sizeof(int)*num_sms*SPACE_LEN);
-        createHilbert(CEIL_DIV(M, BM*CLUSTER_M), CEIL_DIV(N, BN*CLUSTER_N), num_sms*2/CLUSTER_M/CLUSTER_N, space);
-        cudaCheck(cudaMalloc((void **)&_dspace, sizeof(int)*num_sms*SPACE_LEN));
-        cudaCheck(cudaMemcpy(_dspace, space, sizeof(int)*num_sms*SPACE_LEN, cudaMemcpyHostToDevice));
     }
     // Assert cached values are of same size
     assert (M == _prev_m && N == _prev_n && K == _prev_k);
@@ -821,7 +902,7 @@ void runKernel14(int M, int N, int K, bf16 *A, bf16 *B, bf16 *C,
         kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
 
-    kernel<<<num_sms, NUM_THREADS, sMemSize>>>(M, N, K, C, bias, residual, d_tma_map_C, d_tma_map_A, d_tma_map_B, _dspace, num_sms);
+    kernel<<<num_sms, NUM_THREADS, sMemSize>>>(M, N, K, C, bias, residual, d_tma_map_C, d_tma_map_A, d_tma_map_B, num_sms, DB);
 }
     
 } // namespace M14
